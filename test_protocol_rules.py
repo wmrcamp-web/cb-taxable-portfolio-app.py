@@ -1,6 +1,7 @@
-"""Offline regressions for the CB rules shared with the tax-exempt protocol."""
+"""Offline regressions for the deployed Streamlit entry point and shared engine."""
 
 import datetime as dt
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -8,13 +9,16 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 import cb_taxable_portfolio_app as app
+import protocol_engine
+from data_errors import MarketDataError
+from sharadar_provider import SharadarProvider
 
 
 AS_OF = dt.date(2026, 11, 6)
 SPECS = {
     "SHADOW": (0.001, [0.3, 0.1]),
-    "HIGH_RETURN": (0.004, [0.59, 0.1]),
-    "STRONG_LOADING": (0.002, [0.95, 0.1]),
+    "HIGH": (0.004, [0.59, 0.1]),
+    "STRONG": (0.002, [0.95, 0.1]),
     "BELOW": (0.008, [0.589999, -0.589999]),
     "NEGATIVE": (0.003, [0.1, -0.59]),
     "FILL": (0.0015, [0.1, 0.7]),
@@ -31,249 +35,220 @@ def inputs(monkeypatch):
         beta = np.where(weeks < 67, 1.8, 0.8)
         prices[ticker] = 100 * np.cumprod(1 + np.r_[0, beta * spy + drift])
     closes = pd.DataFrame(prices, index=pd.date_range(end=AS_OF, periods=120, freq="W-FRI"))
-    caps = {t: (20 - i) * 1e9 for i, t in enumerate(SPECS)}
-    seen = {"warnings": [], "fits": [], "caps": caps, "closes": closes}
-    monkeypatch.setattr(app, "fetch_sp500_tickers", lambda: pd.DataFrame({
-        "Symbol": list(SPECS), "GICS Sector": ["Technology"] * len(SPECS),
-    }))
-    monkeypatch.setattr(app, "get_sorted_by_market_cap", lambda tickers: (list(tickers), caps))
+    closes["GOOG"] = closes["HIGH"]
+    caps = {ticker: (20 - i) * 1e9 for i, ticker in enumerate(SPECS)}
+    seen = {"warnings": [], "fits": [], "closes": closes, "calls": []}
 
-    def download(tickers, start, end):
-        seen["download"] = (tickers, start, end)
-        return closes.reindex(columns=tickers)
+    class Provider:
+        notes = []
+        price_as_of = AS_OF
+
+        def get_constituents(self, date):
+            seen["calls"].append(("constituents", date))
+            return pd.DataFrame({
+                "Symbol": list(SPECS), "GICS Sector": ["Technology"] * len(SPECS)})
+
+        def get_market_caps(self, tickers, date):
+            return {ticker: caps[ticker] for ticker in tickers}
+
+        def get_weekly_closes(self, tickers, start, end):
+            seen["download"] = (tickers, start, end)
+            return closes.reindex(columns=tickers)
 
     class Analyzer:
         def __init__(self, n_factors, rotation, method):
-            assert (n_factors, rotation, method) == (2, "varimax", "minres")
+            assert rotation == "varimax" and method == "minres"
+            self.n_factors = n_factors
 
         def fit(self, matrix):
             seen["fits"].append(matrix.copy())
-            self.loadings_ = np.array([SPECS[t][1] for t in matrix.columns])
+            self.loadings_ = np.pad(
+                np.array([SPECS[ticker][1] for ticker in matrix.columns]),
+                ((0, 0), (0, self.n_factors - 2)))
 
-    monkeypatch.setattr(app, "_download_close", download)
-    monkeypatch.setattr(app, "FactorAnalyzer", Analyzer)
+    monkeypatch.setattr(app, "configured_provider", lambda settings: Provider())
+    monkeypatch.setattr(app, "_get_holdings_csv_default", lambda: "")
+    monkeypatch.setattr(protocol_engine, "FactorAnalyzer", Analyzer)
     monkeypatch.setattr(app.st, "warning", seen["warnings"].append)
     return seen
 
 
-def run(gate=app.BENCHMARK_GATE, required=(), weights=None, target=6, universe=150):
-    return app._run_pipeline(AS_OF, gate, universe, 2, 0.4, target, list(required), weights or {})
+def run(required=None, **kwargs):
+    required = {} if required is None else required
+    return app._run_pipeline(AS_OF, app.BENCHMARK_GATE, 125, 2, 0.4, 16,
+                             list(required), required, **kwargs)
 
 
-def test_default_gate_and_factor_analysis_use_same_52_week_window(inputs):
-    benchmark, metrics, _, portfolio, _ = run()
+def test_shared_engine_fits_before_gate_and_uses_matched_104_week_window(inputs):
+    result, trace = run()
     prices = inputs["closes"]
-    expected = prices.iloc[-1] / prices.iloc[-53] - 1
-    assert benchmark == pytest.approx(expected["SPY"])
-    assert set(metrics.index) == set(expected.drop("SPY")[expected.drop("SPY") >= benchmark].index)
+    expected = prices.iloc[-1] / prices.iloc[-105] - 1
+    assert result[0] == pytest.approx(expected["SPY"])
+    assert set(trace.survivor_tickers) == set(expected[list(SPECS)][expected[list(SPECS)] >= expected["SPY"]].index)
     pd.testing.assert_frame_equal(
-        inputs["fits"][0], prices.iloc[-53:].pct_change(fill_method=None).iloc[1:][list(SPECS)]
-    )
+        inputs["fits"][0], prices.iloc[-105:].pct_change(fill_method=None).iloc[1:][list(SPECS)])
+    assert "GOOG" not in inputs["fits"][0]
+    assert trace.gate_weeks == 104
     assert inputs["download"][1:] == (AS_OF - dt.timedelta(days=742), AS_OF)
-    assert inputs["download"][0][-1] == "SPY"
-    assert "^GSPC" not in inputs["download"][0]
-    assert portfolio.index.tolist() == [
-        "SHADOW", "HIGH_RETURN", "NEGATIVE", "STRONG_LOADING", "FILL", "CAPPED",
-    ]
 
 
-def test_downside_beta_uses_104_returns_not_only_factor_window(inputs):
-    _, metrics, _, _, _ = run(None)
-    closes = inputs["closes"]
-    returns = closes.iloc[-105:].pct_change(fill_method=None).iloc[1:]
-    short = closes.iloc[-53:].pct_change(fill_method=None).iloc[1:]
-    expected = app.calculate_downside_beta(returns["HIGH_RETURN"], returns["SPY"])
-    assert metrics.loc["HIGH_RETURN", "Downside_Beta"] == pytest.approx(expected)
-    assert expected != pytest.approx(
-        app.calculate_downside_beta(short["HIGH_RETURN"], short["SPY"])
-    )
+def test_must_holds_keep_weights_without_changing_factor_fit(inputs):
+    result, trace = run({"GOOG": 25.0, "STRONG": 10.0})
+    portfolio = result[3]
+    assert portfolio.loc["GOOG", "Weight (%)"] == 25
+    assert portfolio.loc["STRONG", "Weight (%)"] == 10
+    assert portfolio.loc[["GOOG", "STRONG"], "Must_Hold"].all()
+    new = portfolio.loc[~portfolio["Must_Hold"], "Weight (%)"]
+    assert new.tolist() == pytest.approx([65 / len(new)] * len(new))
+    assert portfolio["Weight (%)"].sum() == pytest.approx(100)
+    assert trace.weights_fraction["GOOG"] == 0.25
+    assert "GOOG" not in inputs["fits"][0]
+    assert any("normally excluded" in warning for warning in inputs["warnings"])
 
 
-def test_factor_matrix_matches_canonical_column_major_layout(inputs):
-    returns = inputs["closes"].iloc[-53:].pct_change(fill_method=None).iloc[1:]
-    matrix = app.validate_returns_matrix(returns[list(SPECS)])
-    pd.testing.assert_frame_equal(matrix, returns[list(SPECS)])
-    assert matrix.to_numpy().flags.f_contiguous
-
-
-@pytest.mark.parametrize("down_weeks", [11, 12])
-def test_downside_beta_requires_12_paired_spy_down_weeks(down_weeks):
-    benchmark = pd.Series(np.linspace(-0.04, -0.01, down_weeks))
-    result = app.calculate_downside_beta(benchmark * 0.7, benchmark)
-    if down_weeks == 11:
-        assert np.isnan(result)
-    else:
-        assert result == pytest.approx(0.7)
-        asset = benchmark * 0.7
-        asset.iloc[0] = np.nan
-        assert np.isnan(app.calculate_downside_beta(asset, benchmark))
-
-
-def test_custom_gate_off_and_retained_holding_allocation(inputs):
-    _, _, _, portfolio, _ = run(10.0, ["SHADOW", "HIGH_RETURN"], {"SHADOW": 20, "HIGH_RETURN": 30})
-    assert portfolio.index.tolist() == ["SHADOW", "HIGH_RETURN"]
-    assert portfolio["Weight (%)"].tolist() == [20, 30]
-    _, _, _, portfolio, _ = run(None, ["STRONG_LOADING"], {"STRONG_LOADING": 20})
-    assert portfolio.index[0] == "STRONG_LOADING"
-    assert portfolio.loc["STRONG_LOADING", "Weight (%)"] == 20
-    assert portfolio.loc[~portfolio["Taxable_Holding"], "Weight (%)"].tolist() == [16.0] * 5
+def test_no_must_holds_preserves_equal_weight_protocol(inputs):
+    result, _ = run()
+    portfolio = result[3]
+    assert portfolio["Weight (%)"].tolist() == [round(100 / len(portfolio), 2)] * len(portfolio)
     assert portfolio["Dominant_Factor"].value_counts().max() <= 3
     assert "BELOW" not in portfolio.index
 
 
-@pytest.mark.parametrize("raw", [None, 0, -1, float("nan"), float("inf"), "bad", True])
-def test_unavailable_caps_warn_rank_last_and_do_not_drop(inputs, raw):
-    inputs["caps"]["SHADOW"] = raw
-    _, metrics, _, _, _ = run(None)
-    assert metrics.loc["SHADOW", "Market_Cap"] == 0
-    assert inputs["download"][0][-2:] == ["SHADOW", "SPY"]
-    assert any("assigned zero and ranked last" in w for w in inputs["warnings"])
+def test_real_factor_analyzer_runs_with_deployment_libraries(inputs, monkeypatch):
+    from factor_analyzer import FactorAnalyzer
 
-
-def test_all_missing_caps_keep_constituent_order(inputs):
-    inputs["caps"].clear()
-    _, metrics, _, _, _ = run(None)
-    assert inputs["download"][0] == list(SPECS) + ["SPY"]
-    assert (metrics["Market_Cap"] == 0).all()
-    assert any("constituent order" in w for w in inputs["warnings"])
-
-
-def test_market_caps_use_info_retry_and_never_use_fast_info(monkeypatch):
-    outcomes = [TimeoutError("temporary"), {}, {"marketCap": 123.0}]
-    sleeps = []
-
-    class Ticker:
-        @property
-        def info(self):
-            outcome = outcomes.pop(0)
-            if isinstance(outcome, Exception):
-                raise outcome
-            return outcome
-
-        @property
-        def fast_info(self):
-            pytest.fail("Must use the tax-exempt app's info.marketCap source")
-
-    monkeypatch.setattr(app.yf, "Ticker", lambda ticker: Ticker())
-    monkeypatch.setattr(app.time, "sleep", sleeps.append)
-    assert app._get_market_cap("AAA") == ("AAA", 123.0)
-    assert not outcomes
-    assert sleeps == [1, 2]
-
-
-@pytest.mark.parametrize("raw", [None, 0, -1, float("nan"), float("inf"), "bad", True])
-def test_market_cap_retries_invalid_values_then_warns(monkeypatch, caplog, raw):
-    calls = []
-    sleeps = []
-
-    class Ticker:
-        @property
-        def info(self):
-            calls.append(True)
-            return {"marketCap": raw}
-
-    monkeypatch.setattr(app.yf, "Ticker", lambda ticker: Ticker())
-    monkeypatch.setattr(app.time, "sleep", sleeps.append)
-    assert app._get_market_cap("BAD") == ("BAD", 0.0)
-    assert len(calls) == 3 and sleeps == [1, 2]
-    assert "BAD" in caplog.text and "assigned zero and ranked last" in caplog.text
-
-
-def test_market_cap_failure_is_logged_without_error_details(monkeypatch, caplog):
-    sleeps = []
-
-    def ticker(_ticker):
-        raise ConnectionError("https://example.test?token=SECRET")
-
-    monkeypatch.setattr(app.yf, "Ticker", ticker)
-    monkeypatch.setattr(app.time, "sleep", sleeps.append)
-    assert app._get_market_cap("BAD") == ("BAD", 0.0)
-    assert sleeps == [1, 2]
-    assert "ConnectionError" in caplog.text and "SECRET" not in caplog.text
-
-
-def test_market_cap_fetch_uses_eight_workers_and_refreshes_cached_zero(monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-
-    workers = []
-    caps = {"A": 0.0, "B": 2.0}
-
-    def executor(max_workers):
-        workers.append(max_workers)
-        return ThreadPoolExecutor(max_workers=max_workers)
-
-    monkeypatch.setattr(app, "ThreadPoolExecutor", executor)
-    monkeypatch.setattr(app, "_get_market_cap", lambda ticker: (ticker, caps.get(ticker, 1.0)))
-    tickers = tuple(["A", "B"] + [f"T{i}" for i in range(10)])
-    app.clear_market_data_caches()
-    try:
-        ordered, fetched = app.get_sorted_by_market_cap(tickers)
-        assert workers == [8] and ordered[0] == "B" and ordered[-1] == "A"
-        assert fetched["A"] == 0
-        caps["A"] = 3.0
-        assert app.get_sorted_by_market_cap(tickers)[1]["A"] == 0
-        app.clear_market_data_caches()
-        assert app.get_sorted_by_market_cap(tickers)[0][0] == "A"
-        assert workers == [8, 8]
-    finally:
-        app.clear_market_data_caches()
-
-
-def test_fills_before_slicing_and_keeps_benchmark_failure_explicit(inputs):
+    monkeypatch.setattr(protocol_engine, "FactorAnalyzer", FactorAnalyzer)
     closes = inputs["closes"]
-    closes.loc[closes.index[-53], "HIGH_RETURN"] = np.nan
-    result = run()[1]
-    filled = closes.ffill()
-    assert result.loc["HIGH_RETURN", "T12M_Return"] == pytest.approx(
-        filled["HIGH_RETURN"].iloc[-1] / filled["HIGH_RETURN"].iloc[-53] - 1
-    )
-    closes["SPY"] = np.nan
-    with pytest.raises(RuntimeError, match="benchmark prices"):
-        run()
+    rng = np.random.default_rng(42)
+    for ticker in SPECS:
+        closes[ticker] = 100 * np.cumprod(1 + rng.normal(0.005, 0.02, len(closes)))
+    result, trace = run()
+    assert trace.status == "selected"
+    assert not result[3].empty
+    assert np.isfinite(result[2].to_numpy()).all()
 
 
-def test_download_requests_adjusted_weekly_prices_with_exclusive_end(monkeypatch):
-    seen = {}
-
-    def download(**kwargs):
-        seen.update(kwargs)
-        return pd.DataFrame(
-            {("Close", "SPY"): [100.0, 110.0]},
-            index=pd.date_range("2026-10-23", periods=2, freq="W-FRI"),
-        )
-
-    monkeypatch.setattr(app.yf, "download", download)
-    result = app._download_close(["SPY"], AS_OF - dt.timedelta(days=742), AS_OF)
-    assert seen["interval"] == "1wk" and seen["auto_adjust"] is True
-    assert seen["end"] == AS_OF
-    assert result["SPY"].tolist() == [100, 110]
+def test_selected_52_week_percentage_gate_flows_to_shared_engine(inputs):
+    result, trace = app._run_pipeline(
+        AS_OF, {"spy_t12m_multiplier": 0.75}, 125, 2, 0.4, 16, [], {},
+        lookback_weeks=52, severe_loss_rule=False)
+    spy = inputs["closes"]["SPY"]
+    expected = spy.iloc[-1] / spy.iloc[-53] - 1
+    assert result[0] == pytest.approx(expected)
+    assert trace.gate_threshold == pytest.approx(expected * 0.75)
+    assert trace.gate_weeks == 52
+    assert len(inputs["fits"][0]) == 52
 
 
-def test_dashboard_defaults_to_in_run_spy_gate_without_separate_fetch(inputs, monkeypatch):
-    monkeypatch.setattr(app, "get_benchmark_return",
-                        lambda date: pytest.fail("No separate sidebar benchmark fetch"))
-    monkeypatch.setattr(app, "_get_holdings_csv_default", lambda: "")
-    result = run()
-    calls = []
+def test_100_percent_must_hold_does_not_add_zero_weight_positions(inputs):
+    result, _ = run({"GOOG": 100.0})
+    assert result[3].index.tolist() == ["GOOG"]
+    assert result[3]["Weight (%)"].tolist() == [100.0]
 
-    def pipeline(*args):
-        calls.append(args)
-        return result
 
-    monkeypatch.setattr(app, "_run_pipeline", pipeline)
-    page = AppTest.from_string("import cb_taxable_portfolio_app as app\napp.main()").run(timeout=20)
+def test_missing_must_hold_price_is_not_silently_discarded(inputs):
+    with pytest.raises(MarketDataError, match="Must-hold positions lack a valid latest price"):
+        run({"MISSING": 20.0})
+
+
+@pytest.mark.parametrize("triggered", [False, True])
+def test_loss_year_uses_52_week_spy_trigger_and_changes_shadow_priority(inputs, triggered):
+    closes = inputs["closes"]
+    spy = np.where(np.arange(len(closes) - 1) % 2, -0.03 if triggered else -0.01, 0.015)
+    closes["SPY"] = 100 * np.cumprod(1 + np.r_[0, spy])
+    result, trace = run()
+    assert trace.loss_year is triggered
+    assert trace.loss_year_52w_return == pytest.approx(closes["SPY"].iloc[-1] / closes["SPY"].iloc[-53] - 1)
+    if triggered:
+        assert "return-ranked shadow list" in trace.loss_year_rules
+        assert result[3]["Sector"].value_counts().max() <= 3
+
+
+@pytest.mark.parametrize("row,match", [
+    ("AAA,80,5,LT\nBBB,25,5,ST", "exceed 100"),
+    ("AAA,20,5,LT\nAAA,10,5,ST", "only once"),
+    ("AAA,20,no,LT", "finite GAIN_PCT"),
+    ("AAA,0,5,LT", "greater than 0"),
+    ("AAA,20,5,XX", "term LT or ST"),
+])
+def test_invalid_holdings_block_instead_of_disappearing(row, match):
+    with pytest.raises(ValueError, match=match):
+        app._parse_holdings("TICKER,ALLOCATION_PCT,GAIN_PCT,TERM\n" + row)
+
+
+def test_target_size_and_split_header_validation():
+    text = "TICKER,ALLOCATION_PCT,\nGAIN_PCT,TERM\nBRK.B,25,5,LT\nAAA,10,5,ST"
+    holdings, tickers = app._parse_holdings(text)
+    assert tickers == ["BRK-B", "AAA"]
+    assert holdings.loc[0, "TAX_DRAG"] == pytest.approx(0.25 * 0.05 * 0.239)
+    with pytest.raises(ValueError, match="target portfolio size"):
+        app._parse_holdings(text, 1)
+
+
+def test_deployed_launcher_defaults_and_actual_pipeline(inputs):
+    page = AppTest.from_file(str(Path(__file__).with_name("streamlit_app.py"))).run(timeout=30)
     assert not page.exception
-    assert page.sidebar.radio[0].value == "SPY trailing return (default)"
-    next(b for b in page.button if b.label == "Run protocol").click().run(timeout=20)
+    assert page.selectbox[0].value == 104
+    assert next(item.value for item in page.number_input if item.label == "Top S&P 500 by market cap") == 125
+    assert next(item.value for item in page.number_input if item.label == "Varimax factors") == 12
+    assert next(item.value for item in page.number_input if item.label == "Target portfolio size") == 16
+    assert page.slider[0].value == 0.4
+    assert all(toggle.value for toggle in page.toggle)
+    page.text_area[0].set_value("TICKER,ALLOCATION_PCT,GAIN_PCT,TERM\nGOOG,25,5,LT").run()
+    next(button for button in page.button if button.label == "Run protocol").click().run(timeout=30)
     assert not page.exception and not page.error
-    assert calls[0][1] == app.BENCHMARK_GATE
-    assert any(m.label == "S&P 500 (SPY) 52-week trailing return" for m in page.metric)
+    portfolio = next(item.value for item in page.dataframe if "Must_Hold" in item.value)
+    assert portfolio.loc["GOOG", "Weight (%)"] == 25
+    assert "104-Week Return" in portfolio
+    assert len(page.get("download_button")) == 1
 
 
-def test_dashboard_refresh_clears_market_data_caches(monkeypatch):
-    cleared = []
-    monkeypatch.setattr(app, "clear_market_data_caches", lambda: cleared.append(True))
-    page = AppTest.from_string("import cb_taxable_portfolio_app as app\napp.main()").run(timeout=20)
-    next(b for b in page.sidebar.button if b.label == "Refresh market data").click().run(timeout=20)
-    assert not page.exception and cleared == [True]
-    assert any("caches cleared" in message.value for message in page.sidebar.success)
+def test_invalid_csv_stops_before_provider_call(inputs):
+    page = AppTest.from_file(str(Path(__file__).with_name("streamlit_app.py"))).run(timeout=30)
+    page.text_area[0].set_value("TICKER,ALLOCATION_PCT,GAIN_PCT,TERM\nAAA,120,5,LT").run()
+    next(button for button in page.button if button.label == "Run protocol").click().run(timeout=30)
+    assert not page.exception and page.error
+    assert not inputs["calls"]
+
+
+def test_how_it_works_navigation_uses_new_defaults(inputs):
+    page = AppTest.from_file(str(Path(__file__).with_name("streamlit_app.py"))).run(timeout=30)
+    page.button(key="how_it_works_btn").click().run(timeout=30)
+    assert not page.exception
+    text = " ".join(item.value for item in page.markdown)
+    assert "**104 weeks**" in text and "**125**" in text and "**12 Varimax" in text
+    assert "**must-hold at its entered allocation**" in text
+    page.button(key="back_to_app_btn").click().run(timeout=30)
+    assert not page.exception and page.text_area
+
+
+def test_missing_sharadar_key_stops_without_yahoo(monkeypatch):
+    from sharadar_backtest import configured_provider
+
+    monkeypatch.delenv("SHARADAR_API_KEY", raising=False)
+    monkeypatch.setattr(app, "_settings", lambda: {})
+    monkeypatch.setattr(app, "_get_holdings_csv_default", lambda: "")
+    monkeypatch.setattr(app, "configured_provider", configured_provider)
+    page = AppTest.from_file(str(Path(__file__).with_name("streamlit_app.py"))).run(timeout=30)
+    next(button for button in page.button if button.label == "Run protocol").click().run(timeout=30)
+    assert not page.exception
+    assert any("SHARADAR_API_KEY" in error.value for error in page.error)
+    assert not page.dataframe
+
+
+def test_non_constituent_stock_and_fund_use_resolved_price_tables(tmp_path):
+    class Client:
+        def table(self, resource, fields, **filters):
+            ticker = filters.get("ticker", "")
+            if resource == "tickers":
+                rows = {("stocks", "OTHER"): [("OTHER", "Technology")],
+                        ("funds", "FUND"): [("FUND", None)]}.get((filters["table"], ticker), [])
+                return pd.DataFrame(rows, columns=["ticker", "sector"])
+            assert (resource, ticker) in {("stocks", "OTHER"), ("funds", "FUND,SPY")}
+            return pd.DataFrame([{"ticker": symbol, "date": "2025-01-02", "closeadj": "100"}
+                                 for symbol in ticker.split(",")])
+
+    provider = SharadarProvider("fixture-only", tmp_path, client=Client())
+    assert provider.register_must_hold_tickers(["OTHER", "FUND"]) == {"OTHER": "Technology"}
+    prices = provider.get_weekly_closes(["OTHER", "FUND", "SPY"], dt.date(2024, 12, 30), dt.date(2025, 1, 2))
+    assert set(prices) == {"OTHER", "FUND", "SPY"}

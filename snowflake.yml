@@ -19,4 +19,16 @@ entities:
       - uv.lock
       - streamlit_app.py
       - cb_taxable_portfolio_app.py
+      - portfolio_pipeline.py
+      - protocol_engine.py
+      - sharadar_provider.py
+      - sharadar_backtest.py
+      - data_errors.py
+      - data_provider.py
+      - data_fetcher.py
+      - validation.py
+      - metrics.py
+      - symbol_utils.py
+      - selection_trace.py
+      - taxable_holdings.py
       - snowflake.yml

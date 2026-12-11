@@ -2,30 +2,51 @@
 
 ### CB protocol rules
 
-Both CB apps use SPY, a default gate computed from the same 52 weekly returns
-(53 weekly closes) as each stock, and Varimax factor analysis on that weekly
-return window. Downside beta uses up to 104 weekly returns and requires at least
-12 paired SPY-down weeks. Prices are forward-filled before slicing either window;
-the as-of date is the exclusive download end date.
+`streamlit_app.py` imports `main` from `cb_taxable_portfolio_app.py`. This is the
+entry point deployed from `wmrcamp-web/cb-taxable-portfolio-app.py`, branch `main`.
+The selection modules are ported from Backtest-Protocol's shared engine, including
+Sharadar data acquisition, factor-first selection and taxable must-holds.
 
-Shadow-list candidates come first, ordered by downside beta. Other candidates need
-an absolute factor loading of at least 0.59 and are ranked by trailing return
-descending, maximum absolute loading descending, downside beta ascending, then
-ticker ascending. New selections respect the three-per-dominant-factor limit.
-Unavailable or invalid market caps become zero, produce a warning, and rank last;
-ties preserve constituent order, including when every market cap is unavailable.
-Market caps and constituent lists are current, not point-in-time historical data.
-Both apps use Yahoo Finance `Ticker.info["marketCap"]`, with up to three attempts,
-one- and two-second retry delays, and up to eight parallel fetches. Constituents
-are cached for one hour and market caps for 24 hours. Each app has a **Refresh
-market data** button, which clears only that app's caches. Because the apps fetch
-and cache separately, they can still use different snapshots and produce different
-candidate pools; a shared snapshot would be needed to guarantee identical inputs.
+| Default | Value |
+|---|---|
+| Eligible market-cap pool | 125 |
+| Return gate, factor, downside-beta and ranking window | 104 weeks |
+| Return gate | Meet or exceed SPY over matching weekly closes |
+| Varimax factors | 12 |
+| Shadow cutoff | 0.40 |
+| Non-shadow minimum absolute loading | 0.59 |
+| Target positions | 16 |
+| Severe-loss rule | All three, enabled |
+| Gross-margin preference | Off |
 
-Retained taxable holdings bypass the return gate, keep their allocations, and count
-toward the target size and factor limits. Existing holdings exceeding a factor limit
-are not automatically sold. New picks split the remaining allocation. Tax drag is
-a displayed estimate, not a sell/hold optimizer.
+When SPY's trailing **52-week** return at selection is **-12% or lower**, use
+a 104-week window, a three-holdings-per-sector cap and return-ranked shadow
+priority. Otherwise shadow priority uses downside beta. Factors are fitted before
+the gate; new picks respect three holdings per dominant factor. Downside beta
+requires at least 12 paired SPY-down weeks. The threshold is exploratory, not a
+proven optimum or a guarantee of protection.
+
+Sharadar supplies dated S&P 500 membership and market caps; sector classifications
+are current vendor labels, not point-in-time GICS. The screen excludes Energy and
+specified gold, cryptocurrency and duplicate-share tickers, plus DISCK, FOX, NWS,
+TFCFA and UA. Missing required data stops selection; there is no Yahoo fallback.
+Each screen fetches fresh data, but matching apps can still differ if dates,
+settings or vendor snapshots differ. Legacy Yahoo helper modules remain only as
+dependencies of the copied shared engine and are not used by the app.
+
+Every CSV holding is a **must-hold at its entered portfolio percentage**, counts
+toward the target and is reserved before new picks. It can override screening,
+gate, loading, factor and sector rules, with warnings for overrides and missing
+diagnostics. Remaining weight is divided equally among new picks; with no
+must-holds, all selected holdings are equal-weighted. A 100%-allocated must-hold
+list generates only those positions. Invalid or duplicate entries, allocations
+above 100%, too few target slots, required missing prices or inability to allocate
+remaining weight stop the screen; holdings are never silently discarded.
+Period portfolio return is weighted by the actual allocations. Tax drag is a
+displayed estimate, not a sell/hold optimizer.
+
+Historical exit-policy and saved-backtest controls remain in Backtest Protocol:
+this app selects an as-of portfolio and does not calculate forward-year returns.
 
 Offline regressions (with `pytest` installed alongside the app dependencies):
 
@@ -57,7 +78,16 @@ $ curl -LsSf https://astral.sh/uv/install.sh | sh
 
 The app can be hosted at a public `streamlit.app` URL. The repository includes
 the Streamlit entry point (`streamlit_app.py`) and the locked dependencies
-(`pyproject.toml` and `uv.lock`). The app does not require deployment secrets.
+(`pyproject.toml` and `uv.lock`). The app requires licensed Sharadar access.
+Add this to Streamlit **Secrets** (never commit the actual key):
+
+```toml
+SHARADAR_API_KEY = "your-private-key"
+```
+
+For local runs, `SHARADAR_API_KEY` may instead be an environment variable. Missing
+credentials stop calculation explicitly. Existing `HOLDINGS_CSV` secrets remain
+supported; no keys or holdings are written to repository files.
 
 1. Commit and push the app files to the `main` branch of
    `wmrcamp-web/cb-taxable-portfolio-app.py`.
@@ -65,7 +95,7 @@ the Streamlit entry point (`streamlit_app.py`) and the locked dependencies
    GitHub account that can access the repository, then choose **Create app**.
 3. Select repository `wmrcamp-web/cb-taxable-portfolio-app.py`, branch `main`,
    and entry point `streamlit_app.py`.
-4. In **Advanced settings**, select Python 3.14 to match `.python-version`, and
+4. In **Advanced settings**, select Python 3.13 to match `.python-version`, and
    choose an available custom app subdomain if desired.
 5. Deploy. Community Cloud will provide a public URL and update the app when
    changes are pushed to the selected branch.
@@ -110,9 +140,9 @@ Attach Snowflake's shared PyPI artifact repository
 (`snowflake.snowpark.pypi_shared_repository`) when creating/deploying the app,
 and ensure the deployment role has the required repository usage grant. This
 repository provides Python packages and is separate from external network
-access. The app also fetches market data from Yahoo Finance and the S&P 500
-constituent list from Wikipedia, so its external access integration must allow
-the required HTTPS hosts for those services.
+access. The app fetches membership, market caps, security metadata and adjusted prices
+from `https://api.sharadar.com`; the external access integration must allow that
+host and the deployment must supply `SHARADAR_API_KEY` privately.
 
 The Snowflake CLI connection name prepared for this account is
 `cb-taxable-portfolio`. Once the external access integration is configured and
